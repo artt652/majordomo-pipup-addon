@@ -93,6 +93,9 @@ class pipup extends tts_addon
         if (!in_array($state, array('on', 'off', 'toggle'), true)) {
             return 0;
         }
+        if ($state === 'on' && $this->wakeKey()) {
+            return 1;
+        }
         $url = $this->notifyUrl('/power?state=' . $state);
         if ($url === false) {
             return 0;
@@ -108,6 +111,29 @@ class pipup extends tts_addon
         }
         DebMes("PiPup: screen $state at $url", 'terminals');
         return 1;
+    }
+
+    private function wakeKey()
+    {
+        $url = $this->notifyUrl('/key?key=wakeup');
+        if ($url === false) {
+            return false;
+        }
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_POSTFIELDS, '');
+        $body = '';
+        $httpCode = $this->doRequest($ch, $error, 4, $body);
+        $this->deviceStateCache = null;
+        if ($httpCode !== 200) {
+            return false;
+        }
+        $data = json_decode($body, true);
+        if (!is_array($data) || empty($data['screenOn'])) {
+            return false;
+        }
+        DebMes('PiPup: screen woke with /key wakeup at ' . $url, 'terminals');
+        return true;
     }
 
     private function wakeFor($level)
@@ -398,7 +424,65 @@ class pipup extends tts_addon
         return 'mdm_' . md5($tid . '|' . (string)$phrase);
     }
 
-    function sendCommand($phrase, $title = '', $id = '', $deviceTts = false, $duration = 0)
+    function sendPopup($text, $options = array())
+    {
+        $options = is_array($options) ? $options : array();
+        return $this->sendCommand(
+            $text,
+            isset($options['title']) ? (string)$options['title'] : '',
+            isset($options['id']) ? (string)$options['id'] : '',
+            !empty($options['tts']),
+            isset($options['duration']) ? (int)$options['duration'] : 0,
+            $options
+        );
+    }
+
+    private function popupFields($options)
+    {
+        $fields = array();
+        if (!is_array($options)) {
+            return $fields;
+        }
+        if (!empty($options['buttons']) && is_array($options['buttons']) && !empty($options['callback'])
+            && preg_match('~^https?://~i', (string)$options['callback'])) {
+            $buttons = array();
+            foreach (array_slice(array_values($options['buttons']), 0, 6) as $button) {
+                if (!is_array($button) || !isset($button['id']) || !isset($button['label'])) {
+                    continue;
+                }
+                $item = array('id' => (string)$button['id'], 'label' => (string)$button['label']);
+                if (isset($button['keepOpen'])) {
+                    $item['keepOpen'] = (bool)$button['keepOpen'];
+                }
+                $buttons[] = $item;
+            }
+            if ($buttons) {
+                $fields['buttons'] = $buttons;
+                $fields['callback'] = (string)$options['callback'];
+                if (!empty($options['buttonsKeepOpen'])) {
+                    $fields['buttonsKeepOpen'] = true;
+                }
+            }
+        }
+        if (isset($options['urgency']) && in_array($options['urgency'], array('info', 'warning', 'critical'), true)) {
+            $fields['urgency'] = $options['urgency'];
+        }
+        if (isset($options['clock']) && is_array($options['clock']) && isset($options['clock']['seconds'])) {
+            $fields['clock'] = array(
+                'seconds' => max(0, (int)$options['clock']['seconds']),
+                'running' => !isset($options['clock']['running']) || (bool)$options['clock']['running'],
+            );
+            if (isset($options['clock']['maxAhead'])) {
+                $fields['clock']['maxAhead'] = min(60, max(0, (int)$options['clock']['maxAhead']));
+            }
+        }
+        if (!empty($options['popupWidth']) && (int)$options['popupWidth'] > 0) {
+            $fields['width'] = (int)$options['popupWidth'];
+        }
+        return $fields;
+    }
+
+    function sendCommand($phrase, $title = '', $id = '', $deviceTts = false, $duration = 0, $extra = array())
     {
         if ($title == '') {
             $title = pipupLang('PIPUP_NOTIFICATION');
@@ -438,6 +522,8 @@ class pipup extends tts_addon
                 $forkFields['ttsLanguage'] = SETTINGS_SITE_LANGUAGE;
             }
         }
+
+        $forkFields = array_merge($forkFields, $this->popupFields($extra));
 
         $httpCode = $this->post($url, array_merge($data, $forkFields), $error);
         if ($httpCode === 400) {
@@ -564,6 +650,8 @@ class pipup extends tts_addon
                 $forkFields['liveBadgePosition'] = $options['liveBadgePosition'];
             }
         }
+
+        $forkFields = array_merge($forkFields, $this->popupFields($options));
 
         DebMes("Sending $type '" . (function_exists('terminalsLogSafe') ? terminalsLogSafe($uri) : preg_replace('~//[^/@]+@~', '//***@', $uri))
             . "' to " . $url, 'terminals');
