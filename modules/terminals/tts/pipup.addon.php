@@ -1,42 +1,307 @@
 <?php
 
+include_once(DIR_MODULES . 'terminals/pipup_lang.inc.php');
+
 class pipup extends tts_addon
 {
-    // Собственное свойство: в базовом tts_addon $title объявлен private,
-    // запись в него из наследника создаёт динамическое свойство (Deprecated в PHP 8.2+).
     public $title = 'PiPup';
+    public $description = '';
 
-    // Порт встроенного веб-сервера PiPup по умолчанию
     const DEFAULT_PORT = 7979;
+    const SCREEN_SLEEP_WITHIN = 900;
+
+    private $deviceStateCache = null;
 
     function __construct($terminal)
     {
         $this->title = 'PiPup';
+        $this->description = pipupLang('PIPUP_DESC_PIPUP') . ' ' . pipupLang('PIPUP_DESC_SIGNAL');
         parent::__construct($terminal);
+    }
+
+    function settingsFields()
+    {
+        $voices = array('' => pipupLang('PIPUP_VOICE_ANY'));
+        foreach (self::voiceLabels() as $voice) {
+            $voices[$voice['label']] = $voice['title'] . ' — ' . $voice['count'] . ' ' . pipupLang('PIPUP_IN_CACHE');
+        }
+        $voices['device'] = pipupLang('PIPUP_VOICE_DEVICE');
+        return array(
+            array('NAME' => 'PORT', 'TITLE' => pipupLang('PIPUP_PORT'), 'HINT' => pipupLang('PIPUP_PORT_HINT')),
+            array('NAME' => 'VOLUME', 'TITLE' => pipupLang('PIPUP_MESSAGE_VOLUME'), 'TYPE' => 'number',
+                'HINT' => pipupLang('PIPUP_VOLUME_HINT')),
+            array('NAME' => 'VOICE', 'TITLE' => pipupLang('PIPUP_VOICE'), 'TYPE' => 'combo', 'OPTIONS' => $voices,
+                'DEFAULT' => isset($this->terminal['PLAYER_USERNAME']) ? (string)$this->terminal['PLAYER_USERNAME'] : '',
+                'HINT' => pipupLang('PIPUP_VOICE_HINT')),
+            pipupSignalField(),
+            array('NAME' => 'WAKE_LEVEL', 'TITLE' => pipupLang('PIPUP_WAKE_LEVEL'), 'TYPE' => 'number',
+                'HINT' => pipupLang('PIPUP_WAKE_LEVEL_HINT')),
+            array('NAME' => 'SLEEP_AFTER', 'TITLE' => pipupLang('PIPUP_SLEEP_AFTER'), 'TYPE' => 'checkbox'),
+            array('NAME' => 'CAMERA_FORMAT', 'TITLE' => pipupLang('PIPUP_CAMERA_FORMAT'), 'TYPE' => 'select',
+                'OPTIONS' => array('rtsp' => 'RTSP', 'webrtc' => pipupLang('PIPUP_CAMERA_WEBRTC'))),
+        );
+    }
+
+    function cameraFormat()
+    {
+        $settings = function_exists('terminalsAddonSettings') ? terminalsAddonSettings($this->terminal, 'tts', 'pipup') : array();
+        return (isset($settings['CAMERA_FORMAT']) && $settings['CAMERA_FORMAT'] == 'webrtc') ? 'webrtc' : 'rtsp';
+    }
+
+
+    function deviceState($fresh = false)
+    {
+        if ($this->deviceStateCache !== null && !$fresh) {
+            return $this->deviceStateCache ?: null;
+        }
+        $this->deviceStateCache = false;
+        $url = $this->notifyUrl('/state');
+        if ($url === false) {
+            return null;
+        }
+        $ch = curl_init($url);
+        $body = '';
+        $httpCode = $this->doRequest($ch, $error, 3, $body);
+        $data = ($httpCode === 200) ? json_decode($body, true) : null;
+        if (!is_array($data) || !array_key_exists('screenOn', $data)) {
+            return null;
+        }
+        $this->deviceStateCache = $data;
+        return $data;
+    }
+
+    function screenState($fresh = false)
+    {
+        $state = $this->deviceState($fresh);
+        if ($state === null) {
+            return null;
+        }
+        $power = (isset($state['power']) && is_array($state['power'])) ? $state['power'] : array();
+        $on = !empty($state['screenOn']);
+        $dreaming = !empty($state['dreaming']);
+        return array(
+            'visible' => $on && !$dreaming,
+            'on' => $on,
+            'dreaming' => $dreaming,
+            'can_wake' => !isset($power['canWake']) || !empty($power['canWake']),
+            'can_sleep' => !empty($power['canSleep']),
+        );
+    }
+
+    function screen($state = 'on')
+    {
+        if (!in_array($state, array('on', 'off', 'toggle'), true)) {
+            return 0;
+        }
+        $url = $this->notifyUrl('/power?state=' . $state);
+        if ($url === false) {
+            return 0;
+        }
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_POSTFIELDS, '');
+        $httpCode = $this->doRequest($ch, $error, 4);
+        $this->deviceStateCache = null;
+        if ($httpCode !== 200) {
+            DebMes("PiPup: screen $state at $url failed (HTTP $httpCode) $error", 'terminals');
+            return 0;
+        }
+        DebMes("PiPup: screen $state at $url", 'terminals');
+        return 1;
+    }
+
+    private function wakeFor($level)
+    {
+        $settings = function_exists('terminalsAddonSettings') ? terminalsAddonSettings($this->terminal, 'tts', 'pipup') : array();
+        $wake = isset($settings['WAKE_LEVEL']) ? trim((string)$settings['WAKE_LEVEL']) : '';
+        if ($wake === '' || !is_numeric($wake) || (int)$level < (int)$wake) {
+            return;
+        }
+        $screen = $this->screenState();
+        if ($screen === null || $screen['visible'] || !$screen['can_wake']) {
+            return;
+        }
+        if ($this->screen('on') && !empty($this->terminal['ID']) && function_exists('terminalsQueueStateMark')) {
+            terminalsQueueStateMark((int)$this->terminal['ID'], 'screen_woke', time());
+        }
+    }
+
+    function saveState()
+    {
+        $settings = function_exists('terminalsAddonSettings') ? terminalsAddonSettings($this->terminal, 'tts', 'pipup') : array();
+        if (empty($settings['SLEEP_AFTER'])) {
+            return array();
+        }
+        $screen = $this->screenState();
+        return ($screen !== null && !$screen['visible']) ? array('screen_off' => 1) : array();
+    }
+
+    function restoreState($state)
+    {
+        if (empty($state['screen_off']) || empty($state['screen_woke']) || time() - (int)$state['screen_woke'] > self::SCREEN_SLEEP_WITHIN) {
+            return;
+        }
+        $screen = $this->screenState(true);
+        if ($screen !== null && $screen['visible'] && $screen['can_sleep']) {
+            $this->screen('off');
+        }
+    }
+
+    private function voiceSetting()
+    {
+        $settings = function_exists('terminalsAddonSettings') ? terminalsAddonSettings($this->terminal, 'tts', 'pipup') : array();
+        if (array_key_exists('VOICE', $settings)) {
+            return (string)$settings['VOICE'];
+        }
+        return isset($this->terminal['PLAYER_USERNAME']) ? (string)$this->terminal['PLAYER_USERNAME'] : '';
+    }
+
+    private static function voiceLabels()
+    {
+        $names = array('sanotts' => 'sanoTTS', 'piper_tts' => 'Piper', 'sapi' => 'Windows SAPI',
+            'yandex' => pipupLang('PIPUP_YANDEX'), 'google' => 'Google');
+        $aliases = array('piper_dict' => 'piper_tts');
+        $dir = ROOT . 'cms/cached/voice';
+        $counts = array();
+        $left = 20000;
+        $stack = array($dir);
+        while ($stack && $left > 0) {
+            $d = array_pop($stack);
+            $list = @scandir($d);
+            if (!is_array($list)) {
+                continue;
+            }
+            foreach ($list as $f) {
+                if ($f == '.' || $f == '..' || --$left <= 0) {
+                    continue;
+                }
+                $path = $d . DIRECTORY_SEPARATOR . $f;
+                if (is_dir($path)) {
+                    if ($d == $dir) {
+                        $stack[] = $path;
+                    }
+                    continue;
+                }
+                $ext = strtolower(pathinfo($f, PATHINFO_EXTENSION));
+                if (!in_array($ext, array('mp3', 'wav', 'ogg', 'opus', 'm4a', 'aac', 'flac'), true)) {
+                    continue;
+                }
+                $name = strtolower(pathinfo($f, PATHINFO_FILENAME));
+                if (!preg_match('/^(?:([a-z0-9_]+?)_)?[0-9a-f]{32}(?:_([a-z0-9_]+))?$/', $name, $m)) {
+                    continue;
+                }
+                $label = !empty($m[1]) ? $m[1] : (isset($m[2]) ? $m[2] : '');
+                if (isset($aliases[$label])) {
+                    $label = $aliases[$label];
+                }
+                if ($label !== '') {
+                    $counts[$label] = isset($counts[$label]) ? $counts[$label] + 1 : 1;
+                }
+            }
+        }
+        arsort($counts);
+        $out = array();
+        foreach ($counts as $label => $count) {
+            $out[] = array('label' => $label, 'title' => isset($names[$label]) ? $names[$label] . ' (' . $label . ')' : $label, 'count' => $count);
+        }
+        return $out;
+    }
+
+    function mediaSeconds($file)
+    {
+        if (file_exists(DIR_MODULES . 'terminals/terminals_media.inc.php')) {
+            include_once DIR_MODULES . 'terminals/terminals_media.inc.php';
+        }
+        return function_exists('terminalsMediaDuration') ? (int)ceil(terminalsMediaDuration($file)) : 0;
+    }
+
+    function useQueue()
+    {
+        return true;
     }
 
     function say($phrase, $level = 0)
     {
-        return $this->sendCommand($phrase, 'Уведомление', $this->messageId($phrase), $this->deviceVoice());
+        $this->wakeFor($level);
+        return $this->sendCommand($phrase, pipupLang('PIPUP_NOTIFICATION'), $this->messageId($phrase), $this->deviceVoice());
+    }
+
+    function showMessage($phrase, $level = 0, $image = '', $cached_file = '', $sender = '')
+    {
+        $this->wakeFor($level);
+        $title = ($sender != '') ? pipupLang('PIPUP_FROM_PREFIX') . ': ' . $sender : pipupLang('PIPUP_NOTIFICATION');
+        $imgUrl = ($image != '') ? $this->fileUrl($image) : false;
+        if ($image != '' && $imgUrl === false) {
+            DebMes("PiPup: image not found: $image", 'terminals');
+        }
+        if ($imgUrl === false) {
+            if ($cached_file != '') {
+                return ($this->deviceVoice() || !$this->engineAllowed($cached_file)) ? 0
+                    : $this->soundMessage($phrase, $cached_file, '🔊 ' . $title);
+            }
+            return $this->sendCommand($phrase, $title, $this->messageId($phrase), $this->deviceVoice());
+        }
+        $url = $this->notifyUrl('/notify');
+        if ($url === false) {
+            return 0;
+        }
+        $data = array(
+            'duration' => $this->autoDuration($phrase),
+            'position' => 0,
+            'title' => $title,
+            'titleColor' => '#0066cc',
+            'titleSize' => 20,
+            'message' => (string)$phrase,
+            'messageColor' => '#000000',
+            'messageSize' => 14,
+            'backgroundColor' => '#ffffff',
+            'media' => array('image' => array('uri' => $imgUrl, 'width' => 480)),
+        );
+        $forkFields = array(
+            'id' => $this->messageId($phrase),
+            'stack' => 'vertical',
+        );
+        if ($this->deviceVoice()) {
+            $forkFields['tts'] = (string)$phrase;
+            if (defined('SETTINGS_SITE_LANGUAGE') && SETTINGS_SITE_LANGUAGE != '') {
+                $forkFields['ttsLanguage'] = SETTINGS_SITE_LANGUAGE;
+            }
+        } elseif ($cached_file != '' && $this->engineAllowed($cached_file)) {
+            $soundUrl = $this->fileUrl($cached_file);
+            if ($soundUrl !== false) {
+                $data['sound'] = $soundUrl;
+                if ($this->messageVolume() !== null) {
+                    $data['soundVolume'] = $this->messageVolume();
+                }
+                $local = $this->localPath($cached_file);
+                if ($local !== false && ($seconds = $this->mediaSeconds($local)) > 0) {
+                    $data['duration'] = max($data['duration'], $seconds + 2);
+                }
+            }
+        }
+        DebMes("Sending message with image '$image' to " . $url, 'terminals');
+        $httpCode = $this->post($url, array_merge($data, $forkFields), $error);
+        if ($httpCode === 400) {
+            $httpCode = $this->post($url, $data, $error);
+        }
+        if ($httpCode !== 200) {
+            DebMes("PiPup: message with image to $url failed (HTTP $httpCode) $error", 'terminals');
+            return 0;
+        }
+        return 1;
     }
 
     function ask($phrase, $level = 0)
     {
-        return $this->sendCommand($phrase, 'Вопрос', $this->messageId($phrase), $this->deviceVoice());
+        $this->wakeFor(max((int)$level, 9999));
+        return $this->sendCommand($phrase, pipupLang('PIPUP_QUESTION'), $this->messageId($phrase), $this->deviceVoice());
     }
 
-    /**
-     * Окно с текстом, который произносит синтезатор речи самого устройства (поле tts PiPup).
-     * Для вызова из сценариев, независимо от настройки терминала.
-     */
-    function sayDevice($phrase, $title = 'Уведомление', $duration = 0)
+    function sayDevice($phrase, $title = '', $duration = 0)
     {
         return $this->sendCommand($phrase, $title, $this->messageId($phrase), true, $duration);
     }
 
-    /**
-     * Длительность окна по длине текста: 10 с + 1 с на каждые 15 символов, не больше 60 с.
-     */
     public function autoDuration($text)
     {
         $text = (string)$text;
@@ -44,23 +309,42 @@ class pipup extends tts_addon
         return (int)min(60, 10 + ceil($len / 15));
     }
 
-    /**
-     * Готовый аудиофайл от генератора речи (SAY_CACHED_READY → terminals → sayCached).
-     * То же окно, что открыл say() (тот же id), перерисовывается со значком 🔊 и звуком.
-     */
     function sayCached($phrase, $level = 0, $cached_file = '')
     {
-        // Выбор генератора голоса: поле «Имя пользователя» плеера в карточке терминала.
-        // Значение — метка генератора в имени файла: префикс (sanotts, piper_tts, rh, sapi)
-        // или суффикс (yandex, google, ivona, tilde); можно несколько через запятую.
-        // device — говорить синтезатором самого устройства, файлы генераторов не использовать.
-        // Пусто — принимать файлы любого генератора.
+        return $this->soundMessage($phrase, $cached_file, '🔊 ' . pipupLang('PIPUP_NOTIFICATION'));
+    }
+
+    function playFile($file, $level = 0, $title = '', $known = 0)
+    {
+        $this->wakeFor($level);
+        $soundUrl = $this->fileUrl($file);
+        if ($soundUrl === false) {
+            DebMes("PiPup: sound not found: $file", 'terminals');
+            return 0;
+        }
+        $duration = 5;
+        $local = $this->localPath($file);
+        if ($known > 0) {
+            $duration = max(3, (int)ceil($known) + 2);
+        } elseif ($local !== false && ($seconds = $this->mediaSeconds($local)) > 0) {
+            $duration = max(3, $seconds + 2);
+        }
+        return $this->sendSound($soundUrl, '', ($title != '') ? '🔊 ' . $title : '🔊', $duration, $this->messageVolume());
+    }
+
+    private function messageVolume()
+    {
+        $settings = function_exists('terminalsAddonSettings') ? terminalsAddonSettings($this->terminal, 'tts', 'pipup') : array();
+        return (isset($settings['VOLUME']) && (int)$settings['VOLUME'] > 0) ? min(100, (int)$settings['VOLUME']) / 100 : null;
+    }
+
+    private function soundMessage($phrase, $cached_file, $title)
+    {
         if ($this->deviceVoice()) {
-            // Терминал говорит голосом устройства — файлы генераторов не нужны
             return 0;
         }
         if (!$this->engineAllowed($cached_file)) {
-            DebMes('PiPup: skip ' . basename((string)$cached_file) . ' (terminal voice: ' . $this->terminal['PLAYER_USERNAME'] . ')', 'terminals');
+            DebMes('PiPup: skip ' . basename((string)$cached_file) . ' (terminal voice: ' . $this->voiceSetting() . ')', 'terminals');
             return 0;
         }
         $soundUrl = $this->fileUrl($cached_file);
@@ -68,19 +352,17 @@ class pipup extends tts_addon
             DebMes("PiPup: cannot build URL for cached file '$cached_file'", 'terminals');
             return 0;
         }
-        // Окно висит не меньше, чем нужно на чтение текста, и не меньше длины звука + 2 с
         $duration = $this->autoDuration($phrase);
         $local = $this->localPath($cached_file);
-        if ($local !== false && function_exists('getMediaDurationSeconds')) {
-            $duration = max($duration, (int)getMediaDurationSeconds($local) + 2);
+        if ($local !== false && ($seconds = $this->mediaSeconds($local)) > 0) {
+            $duration = max($duration, $seconds + 2);
         }
-        return $this->sendSound($soundUrl, $phrase, '🔊 Уведомление', $duration, null, $this->messageId($phrase));
+        return $this->sendSound($soundUrl, $phrase, $title, $duration, $this->messageVolume(), $this->messageId($phrase));
     }
 
-    // Голос устройства: в поле «Имя пользователя» указано device
     private function deviceVoice()
     {
-        $filter = isset($this->terminal['PLAYER_USERNAME']) ? strtolower((string)$this->terminal['PLAYER_USERNAME']) : '';
+        $filter = strtolower($this->voiceSetting());
         foreach (explode(',', $filter) as $engine) {
             if (trim($engine) === 'device') {
                 return true;
@@ -89,16 +371,12 @@ class pipup extends tts_addon
         return false;
     }
 
-    // Подходит ли файл генератору, выбранному для терминала
     private function engineAllowed($cached_file)
     {
-        $filter = isset($this->terminal['PLAYER_USERNAME']) ? trim((string)$this->terminal['PLAYER_USERNAME']) : '';
+        $filter = trim($this->voiceSetting());
         if ($filter === '') {
             return true;
         }
-        // Имя файла без расширения. Генераторы метят файлы по-разному:
-        // префиксом (sanotts_<md5>, piper_tts_<md5>, rh_<md5>, sapi_<md5>)
-        // или суффиксом (<md5>_yandex, <md5>_google, <md5>_ivona, <md5>_tilde).
         $name = strtolower(pathinfo((string)$cached_file, PATHINFO_FILENAME));
         foreach (explode(',', $filter) as $engine) {
             $engine = strtolower(trim($engine));
@@ -114,15 +392,17 @@ class pipup extends tts_addon
         return false;
     }
 
-    // Один id для say() и sayCached() одной фразы: окно одно, звук «догоняет» текст
     private function messageId($phrase)
     {
         $tid = isset($this->terminal['ID']) ? $this->terminal['ID'] : '';
         return 'mdm_' . md5($tid . '|' . (string)$phrase);
     }
 
-    function sendCommand($phrase, $title = 'Уведомление', $id = '', $deviceTts = false, $duration = 0)
+    function sendCommand($phrase, $title = '', $id = '', $deviceTts = false, $duration = 0)
     {
+        if ($title == '') {
+            $title = pipupLang('PIPUP_NOTIFICATION');
+        }
         if (empty($this->terminal['HOST'])) {
             return 0;
         }
@@ -148,15 +428,11 @@ class pipup extends tts_addon
             'backgroundColor' => '#ffffff',
         );
 
-        // Форк PiPup (mhoogenbosch): уведомления без id занимают один слот и заменяют друг друга.
-        // Уникальный id — отдельное окно, stack — выстраивать окна в столбик, а не друг на друга.
         $forkFields = array(
             'id' => ($id != '') ? (string)$id : 'mdm_' . str_replace('.', '_', uniqid('', true)),
             'stack' => 'vertical',
         );
         if ($deviceTts) {
-            // Произнести текст синтезатором устройства (только форк PiPup).
-            // Язык — язык сайта MajorDoMo; без него устройство берёт свой язык по умолчанию.
             $forkFields['tts'] = (string)$phrase;
             if (defined('SETTINGS_SITE_LANGUAGE') && SETTINGS_SITE_LANGUAGE != '') {
                 $forkFields['ttsLanguage'] = SETTINGS_SITE_LANGUAGE;
@@ -165,7 +441,6 @@ class pipup extends tts_addon
 
         $httpCode = $this->post($url, array_merge($data, $forkFields), $error);
         if ($httpCode === 400) {
-            // Оригинальный PiPup не знает полей id/stack и отвечает 400 — повторяем без них.
             $httpCode = $this->post($url, $data, $error);
         }
 
@@ -177,11 +452,6 @@ class pipup extends tts_addon
         return 1;
     }
 
-    /**
-     * Показать картинку (для вызова из сценариев).
-     * $image — URL (http/https, телевизор должен до него достучаться)
-     *          или локальный путь к файлу (отправляется файлом через multipart).
-     */
     function sendImage($image, $text = '', $title = '', $width = 480, $duration = 30)
     {
         if (empty($this->terminal['HOST']) || $image == '') {
@@ -194,7 +464,7 @@ class pipup extends tts_addon
         $host = $this->hostPort();
         $url = 'http://' . $host . '/notify';
         if ($title == '') {
-            $title = 'Уведомление';
+            $title = pipupLang('PIPUP_NOTIFICATION');
         }
 
         $data = array(
@@ -233,7 +503,6 @@ class pipup extends tts_addon
 
         $httpCode = $this->post($url, array_merge($data, $forkFields), $error, $multipart);
         if ($httpCode === 400) {
-            // Оригинальный PiPup не знает полей id/stack — повторяем без них.
             $httpCode = $this->post($url, $data, $error, $multipart);
         }
         if ($httpCode !== 200) {
@@ -243,17 +512,6 @@ class pipup extends tts_addon
         return 1;
     }
 
-    /**
-     * Показать видео (для вызова из сценариев). Видео передаётся только ссылкой,
-     * телевизор подключается к источнику сам.
-     * $type:    'video' — RTSP/HLS/MP4 (ExoPlayer), 'web' — веб-страница/MJPEG,
-     *           'whep' — WebRTC из go2rtc (/api/webrtc?src=...), только форк >= 0.25
-     * $options: width, height, poster (URL снимка до первого кадра), muted (по умолчанию true),
-     *           duration (0 — пока не вызовут cancel()), id (тот же id — обновить окно на месте),
-     *           liveBadge (true — плашка «Live» поверх видео), liveBadgeColor (#RRGGBB),
-     *           liveBadgePosition (top_left|top_right|bottom_left|bottom_right)
-     * Поля poster/whep/height/liveBadge* понимает только форк PiPup.
-     */
     function sendVideo($uri, $text = '', $title = '', $type = 'video', $options = array())
     {
         if (!in_array($type, array('video', 'web', 'whep'), true) || $uri == '') {
@@ -283,13 +541,12 @@ class pipup extends tts_addon
         $data = array(
             'duration' => isset($options['duration']) ? (int)$options['duration'] : 30,
             'position' => 0,
-            'title' => ($title == '') ? 'Камера' : $title,
+            'title' => ($title == '') ? pipupLang('PIPUP_CAMERA') : $title,
             'titleColor' => '#8ab4f8',
             'titleSize' => 20,
             'message' => (string)$text,
             'messageColor' => '#e8eaed',
             'messageSize' => 14,
-            // тёмный фон: до первого кадра окно видео не белое, рамка не спорит с картинкой
             'backgroundColor' => '#202124',
             'media' => array($type => $media),
         );
@@ -297,7 +554,6 @@ class pipup extends tts_addon
             'id' => !empty($options['id']) ? (string)$options['id'] : 'mdm_' . str_replace('.', '_', uniqid('', true)),
             'stack' => 'vertical',
         );
-        // Плашка «Live» поверх видео (только форк), появляется с первым кадром
         if (!empty($options['liveBadge'])) {
             $forkFields['liveBadge'] = true;
             if (!empty($options['liveBadgeColor'])) {
@@ -309,7 +565,8 @@ class pipup extends tts_addon
             }
         }
 
-        DebMes("Sending $type '$uri' to " . $url, 'terminals');
+        DebMes("Sending $type '" . (function_exists('terminalsLogSafe') ? terminalsLogSafe($uri) : preg_replace('~//[^/@]+@~', '//***@', $uri))
+            . "' to " . $url, 'terminals');
         $httpCode = $this->post($url, array_merge($data, $forkFields), $error);
         if ($httpCode === 400) {
             $httpCode = $this->post($url, $data, $error);
@@ -321,10 +578,6 @@ class pipup extends tts_addon
         return 1;
     }
 
-    /**
-     * Окно со звуком по ссылке (поле sound, только форк PiPup >= 0.18).
-     * Используется плеером app_player «pipup_play». $volume — 0..1 или null.
-     */
     function sendSound($soundUrl, $text = '', $title = '', $duration = 15, $volume = null, $id = '')
     {
         $url = $this->notifyUrl('/notify');
@@ -346,7 +599,6 @@ class pipup extends tts_addon
         if ($volume !== null) {
             $data['soundVolume'] = max(0, min(1, (float)$volume));
         }
-        // По умолчанию id новый: при том же id и том же содержимом PiPup звук не проигрывает
         $forkFields = array(
             'id' => ($id != '') ? (string)$id : 'mdm_' . str_replace('.', '_', uniqid('', true)),
             'stack' => 'vertical',
@@ -364,11 +616,6 @@ class pipup extends tts_addon
         return 1;
     }
 
-    /**
-     * Картинка, которую обычный загрузчик PiPup не показывает (SVG, в т.ч. анимированный),
-     * через встроенный браузер PiPup. Картинка вписывается в квадрат $size x $size px.
-     * $image — локальный путь внутри веб-корня или ссылка http(s).
-     */
     function sendWebImage($image, $text = '', $title = '', $size = 220, $duration = 0, $id = '')
     {
         $imgUrl = $this->fileUrl($image);
@@ -380,7 +627,6 @@ class pipup extends tts_addon
         if ($page === false) {
             return 0;
         }
-        // Своя картинка сервера — относительным путём (тот же адрес, что у страницы)
         $src = ($this->localPath($image) !== false) ? parse_url($imgUrl, PHP_URL_PATH) : $imgUrl;
         $options = array(
             'width' => (int)$size,
@@ -390,10 +636,9 @@ class pipup extends tts_addon
         if ($id != '') {
             $options['id'] = $id;
         }
-        return $this->sendVideo($page . '?src=' . rawurlencode($src), $text, ($title == '') ? 'Уведомление' : $title, 'web', $options);
+        return $this->sendVideo($page . '?src=' . rawurlencode($src), $text, ($title == '') ? pipupLang('PIPUP_NOTIFICATION') : $title, 'web', $options);
     }
 
-    // Страница-обёртка для sendWebImage(): без отступов, картинка вписана в окно
     private function viewerPage()
     {
         $file = ROOT . 'cms/cached/pipup_view.html';
@@ -414,25 +659,16 @@ class pipup extends tts_addon
         return $this->fileUrl($file);
     }
 
-    /**
-     * Закрыть все окна PiPup на устройстве (форк >= 0.24; оригинал закрывает текущее окно).
-     */
     function cancelAll()
     {
         return $this->cancelRequest('/cancel?all=true');
     }
 
-    /**
-     * Закрыть окно сообщения, показанного say()/sayTo()/ask()/sayDevice(), по его тексту.
-     */
     function cancelMessage($phrase)
     {
         return $this->cancel($this->messageId($phrase));
     }
 
-    /**
-     * Закрыть окно: с $id — только окно с этим id (форк), без $id — окно, отправленное без id.
-     */
     function cancel($id = '')
     {
         return $this->cancelRequest('/cancel' . ($id != '' ? '?id=' . rawurlencode($id) : ''));
@@ -455,14 +691,11 @@ class pipup extends tts_addon
         return 1;
     }
 
-    /**
-     * Локальный файл внутри веб-корня (realpath) или false.
-     */
     public function localPath($input)
     {
         $input = trim((string)$input);
         if ($input === '' || preg_match('/^[a-z][a-z0-9+.\-]*:\/\//i', $input)) {
-            return false; // любая ссылка (http, rtsp, ...) — не локальный файл
+            return false;
         }
         $path = $input;
         if (!is_file($path) && is_file(ROOT . ltrim($path, '/'))) {
@@ -479,10 +712,6 @@ class pipup extends tts_addon
         return $real;
     }
 
-    /**
-     * URL, по которому устройство заберёт файл (LAN-IP сервера + порт из BASE_URL), или false.
-     * Ссылки http(s) возвращаются как есть.
-     */
     public function fileUrl($input)
     {
         $input = trim((string)$input);
@@ -503,16 +732,23 @@ class pipup extends tts_addon
         return 'http://' . $ip . ($port ? ':' . $port : '') . rtrim(ROOTHTML, '/') . '/' . $rel;
     }
 
-    // ip:порт PiPup. «Адрес» терминала — только IP или имя устройства (порт, если вписан, отбрасывается),
-    // порт PiPup — поле «Порт» плеера, пусто — 7979
     private function hostPort()
     {
         $host = preg_replace('/:\d*$/', '', trim($this->terminal['HOST']));
-        $port = isset($this->terminal['PLAYER_PORT']) ? (int)$this->terminal['PLAYER_PORT'] : 0;
+        $settings = function_exists('terminalsAddonSettings') ? terminalsAddonSettings($this->terminal, 'tts', 'pipup') : array();
+        $port = !empty($settings['PORT']) ? (int)$settings['PORT'] : 0;
+        if ($port <= 0 || $port > 65535) {
+            $port = isset($this->terminal['PLAYER_PORT']) ? (int)$this->terminal['PLAYER_PORT'] : 0;
+        }
         return $host . ':' . (($port > 0 && $port < 65536) ? $port : self::DEFAULT_PORT);
     }
 
-    // Адрес PiPup для пути $path, false — нет HOST или curl
+    function deviceAddress()
+    {
+        $parts = explode(':', $this->hostPort());
+        return array($parts[0], isset($parts[1]) ? (int)$parts[1] : 0);
+    }
+
     private function notifyUrl($path)
     {
         if (empty($this->terminal['HOST'])) {
@@ -526,12 +762,10 @@ class pipup extends tts_addon
         return 'http://' . $host . $path;
     }
 
-    // POST JSON или multipart, возвращает HTTP-код (0 — нет соединения)
     private function post($url, $data, &$error, $multipart = false)
     {
         $error = '';
         if ($multipart) {
-            // multipart: все поля, кроме файла, передаются строками
             foreach ($data as $k => $v) {
                 if (!is_object($v)) {
                     $data[$k] = (string)$v;
@@ -539,11 +773,9 @@ class pipup extends tts_addon
             }
             $ch = curl_init($url);
             curl_setopt($ch, CURLOPT_POST, true);
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $data); // Content-Type с boundary curl выставит сам
-            // NanoHTTPD декодирует текстовые поля multipart в кодировке из заголовка запроса
-            // (по умолчанию US-ASCII — отсюда «кракозябры»). boundary curl допишет сам.
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $data);
             curl_setopt($ch, CURLOPT_HTTPHEADER, array('Content-Type: multipart/form-data; charset=UTF-8'));
-            return $this->doRequest($ch, $error, 10); // с запасом на передачу файла
+            return $this->doRequest($ch, $error, 10);
         }
         $flags = JSON_UNESCAPED_UNICODE;
         if (defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
@@ -566,20 +798,21 @@ class pipup extends tts_addon
         return $this->doRequest($ch, $error, 4);
     }
 
-    private function doRequest($ch, &$error, $timeout)
+    private function doRequest($ch, &$error, $timeout, &$body = null)
     {
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 2);
         curl_setopt($ch, CURLOPT_TIMEOUT, (int)$timeout);
 
         $result = curl_exec($ch);
+        $body = is_string($result) ? $result : '';
         $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
         if ($result === false) {
             $error = curl_error($ch);
             $httpCode = 0;
         }
         if (PHP_VERSION_ID < 80000) {
-            curl_close($ch); // с PHP 8.0 не нужен, в PHP 8.5 — Deprecated
+            curl_close($ch);
         }
         return $httpCode;
     }
