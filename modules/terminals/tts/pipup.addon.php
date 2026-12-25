@@ -9,6 +9,15 @@ class pipup extends tts_addon
 
     const DEFAULT_PORT = 7979;
     const SCREEN_SLEEP_WITHIN = 900;
+    const DURATION_MAX = 60;
+    const LOOK_DEFAULTS = array(
+        'position' => 0,
+        'titleColor' => '#0066cc',
+        'titleSize' => 20,
+        'messageColor' => '#000000',
+        'messageSize' => 14,
+        'backgroundColor' => '#ffffff',
+    );
 
     private $deviceStateCache = null;
 
@@ -39,7 +48,51 @@ class pipup extends tts_addon
             array('NAME' => 'SLEEP_AFTER', 'TITLE' => pipupLang('PIPUP_SLEEP_AFTER'), 'TYPE' => 'checkbox'),
             array('NAME' => 'CAMERA_FORMAT', 'TITLE' => pipupLang('PIPUP_CAMERA_FORMAT'), 'TYPE' => 'select',
                 'OPTIONS' => array('rtsp' => 'RTSP', 'webrtc' => pipupLang('PIPUP_CAMERA_WEBRTC'))),
+            array('NAME' => 'POSITION', 'TITLE' => pipupLang('PIPUP_POSITION'), 'TYPE' => 'select', 'OPTIONS' => array(
+                '0' => pipupLang('PIPUP_POS_TOP_RIGHT'),
+                '1' => pipupLang('PIPUP_POS_TOP_LEFT'),
+                '2' => pipupLang('PIPUP_POS_BOTTOM_RIGHT'),
+                '3' => pipupLang('PIPUP_POS_BOTTOM_LEFT'),
+                '4' => pipupLang('PIPUP_POS_CENTER'))),
+            array('NAME' => 'TITLE_COLOR', 'TITLE' => pipupLang('PIPUP_TITLE_COLOR'), 'HINT' => self::LOOK_DEFAULTS['titleColor']),
+            array('NAME' => 'MESSAGE_COLOR', 'TITLE' => pipupLang('PIPUP_MESSAGE_COLOR'), 'HINT' => self::LOOK_DEFAULTS['messageColor']),
+            array('NAME' => 'BACKGROUND_COLOR', 'TITLE' => pipupLang('PIPUP_BACKGROUND_COLOR'), 'HINT' => self::LOOK_DEFAULTS['backgroundColor']),
+            array('NAME' => 'TITLE_SIZE', 'TITLE' => pipupLang('PIPUP_TITLE_SIZE'), 'TYPE' => 'number', 'HINT' => (string)self::LOOK_DEFAULTS['titleSize']),
+            array('NAME' => 'MESSAGE_SIZE', 'TITLE' => pipupLang('PIPUP_MESSAGE_SIZE'), 'TYPE' => 'number', 'HINT' => (string)self::LOOK_DEFAULTS['messageSize']),
+            array('NAME' => 'DURATION_MAX', 'TITLE' => pipupLang('PIPUP_DURATION_MAX'), 'TYPE' => 'number', 'HINT' => (string)self::DURATION_MAX),
+            array('NAME' => 'SLEEP_WITHIN', 'TITLE' => pipupLang('PIPUP_SLEEP_WITHIN'), 'TYPE' => 'number', 'HINT' => (string)self::SCREEN_SLEEP_WITHIN),
         );
+    }
+
+    function setting($name)
+    {
+        $settings = function_exists('terminalsAddonSettings') ? terminalsAddonSettings($this->terminal, 'tts', 'pipup') : array();
+        return isset($settings[$name]) ? trim((string)$settings[$name]) : '';
+    }
+
+    function lookParams()
+    {
+        $look = self::LOOK_DEFAULTS;
+        $position = $this->setting('POSITION');
+        $look['position'] = ($position !== '' && $position >= 0 && $position <= 4) ? (int)$position : 0;
+        foreach (array('titleColor' => 'TITLE_COLOR', 'messageColor' => 'MESSAGE_COLOR', 'backgroundColor' => 'BACKGROUND_COLOR') as $key => $name) {
+            if (preg_match('/^#[0-9a-fA-F]{3,8}$/', $this->setting($name))) {
+                $look[$key] = $this->setting($name);
+            }
+        }
+        foreach (array('titleSize' => 'TITLE_SIZE', 'messageSize' => 'MESSAGE_SIZE') as $key => $name) {
+            $size = (int)$this->setting($name);
+            if ($size >= 8 && $size <= 120) {
+                $look[$key] = $size;
+            }
+        }
+        return $look;
+    }
+
+    function sleepWithin()
+    {
+        $seconds = (int)$this->setting('SLEEP_WITHIN');
+        return ($seconds > 0) ? $seconds : self::SCREEN_SLEEP_WITHIN;
     }
 
     function cameraFormat()
@@ -164,7 +217,7 @@ class pipup extends tts_addon
 
     function restoreState($state)
     {
-        if (empty($state['screen_off']) || empty($state['screen_woke']) || time() - (int)$state['screen_woke'] > self::SCREEN_SLEEP_WITHIN) {
+        if (empty($state['screen_off']) || empty($state['screen_woke']) || time() - (int)$state['screen_woke'] > $this->sleepWithin()) {
             return;
         }
         $screen = $this->screenState(true);
@@ -273,16 +326,11 @@ class pipup extends tts_addon
         }
         $data = array(
             'duration' => $this->autoDuration($phrase),
-            'position' => 0,
             'title' => $title,
-            'titleColor' => '#0066cc',
-            'titleSize' => 20,
             'message' => (string)$phrase,
-            'messageColor' => '#000000',
-            'messageSize' => 14,
-            'backgroundColor' => '#ffffff',
             'media' => array('image' => array('uri' => $imgUrl, 'width' => 480)),
         );
+        $data = array_merge($data, $this->lookParams());
         $forkFields = array(
             'id' => $this->messageId($phrase),
             'stack' => 'vertical',
@@ -332,7 +380,8 @@ class pipup extends tts_addon
     {
         $text = (string)$text;
         $len = function_exists('mb_strlen') ? mb_strlen($text, 'UTF-8') : strlen($text);
-        return (int)min(60, 10 + ceil($len / 15));
+        $max = (int)$this->setting('DURATION_MAX');
+        return (int)min(($max > 0) ? $max : self::DURATION_MAX, 10 + ceil($len / 15));
     }
 
     function sayCached($phrase, $level = 0, $cached_file = '')
@@ -502,15 +551,10 @@ class pipup extends tts_addon
 
         $data = array(
             'duration' => ((int)$duration > 0) ? (int)$duration : $this->autoDuration($phrase),
-            'position' => 0,
             'title' => $title,
-            'titleColor' => '#0066cc',
-            'titleSize' => 20,
             'message' => (string)$phrase,
-            'messageColor' => '#000000',
-            'messageSize' => 14,
-            'backgroundColor' => '#ffffff',
         );
+        $data = array_merge($data, $this->lookParams());
 
         $forkFields = array(
             'id' => ($id != '') ? (string)$id : 'mdm_' . str_replace('.', '_', uniqid('', true)),
@@ -555,15 +599,10 @@ class pipup extends tts_addon
 
         $data = array(
             'duration' => max(1, (int)$duration),
-            'position' => 0,
             'title' => $title,
-            'titleColor' => '#0066cc',
-            'titleSize' => 20,
             'message' => (string)$text,
-            'messageColor' => '#000000',
-            'messageSize' => 14,
-            'backgroundColor' => '#ffffff',
         );
+        $data = array_merge($data, $this->lookParams());
         $forkFields = array(
             'id' => 'mdm_' . str_replace('.', '_', uniqid('', true)),
             'stack' => 'vertical',
@@ -674,16 +713,11 @@ class pipup extends tts_addon
         }
         $data = array(
             'duration' => max(3, (int)$duration),
-            'position' => 0,
             'title' => ($title == '') ? '🔊' : $title,
-            'titleColor' => '#0066cc',
-            'titleSize' => 20,
             'message' => (string)$text,
-            'messageColor' => '#000000',
-            'messageSize' => 14,
-            'backgroundColor' => '#ffffff',
             'sound' => $soundUrl,
         );
+        $data = array_merge($data, $this->lookParams());
         if ($volume !== null) {
             $data['soundVolume'] = max(0, min(1, (float)$volume));
         }
